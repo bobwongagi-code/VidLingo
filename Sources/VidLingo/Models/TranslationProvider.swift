@@ -53,22 +53,11 @@ enum TranslationProviderID: String, CaseIterable, Identifiable, Sendable {
 
     func capabilities(for model: String) -> TranslationProviderCapabilities {
         let normalizedModel = model.lowercased()
-        let supportsVision: Bool
-        switch self {
-        case .rootify:
-            supportsVision = normalizedModel.contains("gpt-4o")
-                || normalizedModel.contains("gpt-4.1")
-                || normalizedModel.contains("gpt-5")
-        case .custom, .deepSeek:
-            supportsVision = normalizedModel.contains("vision")
-                || normalizedModel.contains("-vl")
-                || normalizedModel.contains("gpt-4o")
-                || normalizedModel.contains("gpt-4.1")
-                || normalizedModel.contains("gpt-5")
+        var markers = ["gpt-4o", "gpt-4.1", "gpt-5"]
+        if self != .rootify {
+            markers += ["vision", "-vl"]
         }
-        return TranslationProviderCapabilities(
-            supportsVision: supportsVision
-        )
+        return TranslationProviderCapabilities(supportsVision: markers.contains(where: normalizedModel.contains))
     }
 }
 

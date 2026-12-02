@@ -34,16 +34,24 @@ final class LLMResponseParserTests: XCTestCase {
         }
     }
 
-    func testRejectsLengthLimitedChatCompletion() {
+    func testClassifiesLengthLimitedChatCompletionSeparately() {
         let data = Data(#"{"choices":[{"message":{"content":"部分译文"},"finish_reason":"length"}]}"#.utf8)
+
+        XCTAssertThrowsError(try LLMResponseParser.outputText(from: data)) { error in
+            XCTAssertEqual(error as? LLMResponseParserError, .outputLengthExceeded)
+        }
+    }
+
+    func testRejectsContentFilteredChatCompletion() {
+        let data = Data(#"{"choices":[{"message":{"content":"部分译文"},"finish_reason":"content_filter"}]}"#.utf8)
 
         XCTAssertThrowsError(try LLMResponseParser.outputText(from: data)) { error in
             XCTAssertEqual(error as? LLMResponseParserError, .incompleteOutput)
         }
     }
 
-    func testRejectsContentFilteredChatCompletion() {
-        let data = Data(#"{"choices":[{"message":{"content":"部分译文"},"finish_reason":"content_filter"}]}"#.utf8)
+    func testRejectsToolCallChatCompletionDespitePartialTextAndLengthSignal() {
+        let data = Data(#"{"choices":[{"message":{"content":"部分译文","tool_calls":[{"id":"call_1","type":"function","function":{"name":"lookup","arguments":"{}"}}]},"finish_reason":"length"}]}"#.utf8)
 
         XCTAssertThrowsError(try LLMResponseParser.outputText(from: data)) { error in
             XCTAssertEqual(error as? LLMResponseParserError, .incompleteOutput)
@@ -66,11 +74,93 @@ final class LLMResponseParserTests: XCTestCase {
         }
     }
 
-    func testRejectsIncompleteResponsesPayloadDespitePartialText() {
+    func testClassifiesLengthLimitedResponsesPayloadSeparately() {
         let data = Data(#"{"status":"incomplete","incomplete_details":{"reason":"max_output_tokens"},"output_text":"部分译文"}"#.utf8)
 
         XCTAssertThrowsError(try LLMResponseParser.outputText(from: data)) { error in
+            XCTAssertEqual(error as? LLMResponseParserError, .outputLengthExceeded)
+        }
+    }
+
+    func testClassifiesIncompleteResponsesOutputItemWithLengthReason() {
+        let data = Data(#"{"status":"incomplete","incomplete_details":{"reason":"max_output_tokens"},"output":[{"type":"message","status":"incomplete","content":[{"type":"output_text","text":"部分译文"}]}]}"#.utf8)
+
+        XCTAssertThrowsError(try LLMResponseParser.outputText(from: data)) { error in
+            XCTAssertEqual(error as? LLMResponseParserError, .outputLengthExceeded)
+        }
+    }
+
+    func testDoesNotClassifyMixedUpstreamErrorAndLengthAsRecoverable() {
+        let data = Data(#"{"status":"failed","error":{"message":"gateway failed"},"incomplete_details":{"reason":"max_output_tokens"},"output_text":"部分译文"}"#.utf8)
+
+        XCTAssertThrowsError(try LLMResponseParser.outputText(from: data)) { error in
             XCTAssertEqual(error as? LLMResponseParserError, .incompleteOutput)
+        }
+    }
+
+    func testDoesNotAllowLengthFallbackWhenOutputItemIsFiltered() {
+        let data = Data(#"{"status":"incomplete","incomplete_details":{"reason":"max_output_tokens"},"output":[{"type":"message","status":"incomplete","incomplete_details":{"reason":"content_filter"},"content":[{"type":"output_text","text":"部分译文"}]}]}"#.utf8)
+
+        XCTAssertThrowsError(try LLMResponseParser.outputText(from: data)) { error in
+            XCTAssertEqual(error as? LLMResponseParserError, .incompleteOutput)
+        }
+    }
+
+    func testDoesNotClassifyContentFilteringAsRecoverable() {
+        let data = Data(#"{"status":"incomplete","incomplete_details":{"reason":"content_filter"},"output_text":"部分译文"}"#.utf8)
+
+        XCTAssertThrowsError(try LLMResponseParser.outputText(from: data)) { error in
+            XCTAssertEqual(error as? LLMResponseParserError, .incompleteOutput)
+        }
+    }
+
+    func testDoesNotClassifyRefusalAsRecoverableWhenMixedWithLength() {
+        let data = Data(#"{"choices":[{"message":{"refusal":"不能处理","content":"部分译文"},"finish_reason":"length"}]}"#.utf8)
+
+        XCTAssertThrowsError(try LLMResponseParser.outputText(from: data)) { error in
+            XCTAssertEqual(error as? LLMResponseParserError, .incompleteOutput)
+        }
+    }
+
+    func testDoesNotClassifyCancelledOrInProgressResponsesAsRecoverable() {
+        for status in ["cancelled", "in_progress", "queued"] {
+            let data = Data("{\"status\":\"\(status)\",\"output_text\":\"\"}".utf8)
+            XCTAssertThrowsError(try LLMResponseParser.outputText(from: data)) { error in
+                XCTAssertEqual(error as? LLMResponseParserError, .incompleteOutput)
+            }
+        }
+    }
+
+    func testDoesNotClassifyUnknownStopReasonAsRecoverable() {
+        let data = Data(#"{"choices":[{"message":{"content":"部分译文"},"finish_reason":"future_reason"}]}"#.utf8)
+
+        XCTAssertThrowsError(try LLMResponseParser.outputText(from: data)) { error in
+            XCTAssertEqual(error as? LLMResponseParserError, .incompleteOutput)
+        }
+    }
+
+    func testEmptyTerminalResponsesEnvelopeIsRecoverable() {
+        let data = Data(#"{"status":"completed","output":[],"output_text":""}"#.utf8)
+
+        XCTAssertThrowsError(try LLMResponseParser.outputText(from: data)) { error in
+            XCTAssertEqual(error as? LLMResponseParserError, .emptyOutput)
+        }
+    }
+
+    func testEmptyTerminalChatEnvelopeIsRecoverable() {
+        let data = Data(#"{"choices":[{"message":{"content":""},"finish_reason":"stop"}]}"#.utf8)
+
+        XCTAssertThrowsError(try LLMResponseParser.outputText(from: data)) { error in
+            XCTAssertEqual(error as? LLMResponseParserError, .emptyOutput)
+        }
+    }
+
+    func testEmptyChoicesWithoutMessageContentAreNotRecoverable() {
+        for json in [#"{"choices":[]}"#, #"{"choices":[{}]}"#] {
+            let data = Data(json.utf8)
+            XCTAssertThrowsError(try LLMResponseParser.outputText(from: data)) { error in
+                XCTAssertEqual(error as? LLMResponseParserError, .incompleteOutput)
+            }
         }
     }
 
@@ -84,5 +174,11 @@ final class LLMResponseParserTests: XCTestCase {
         let data = Data(#"{"choices":[{"message":{"content":"完整译文"},"finish_reason":"stop"}]}"#.utf8)
 
         XCTAssertEqual(try LLMResponseParser.outputText(from: data), "完整译文")
+    }
+
+    func testAcceptsResponsesTextInOutputObject() throws {
+        let data = Data(#"{"output":{"content":[{"text":"Responses 译文"}]}}"#.utf8)
+
+        XCTAssertEqual(try LLMResponseParser.outputText(from: data), "Responses 译文")
     }
 }

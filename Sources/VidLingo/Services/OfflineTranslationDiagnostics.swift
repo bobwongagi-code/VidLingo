@@ -11,7 +11,7 @@ struct OfflineTranslationDiagnosticRecord: Codable, Sendable {
     let videoDurationSeconds: Int?
     let outcome: String
     let stages: [OfflineTranslationStageTiming]
-    let errorDescription: String?
+    var errorDescription: String?
 }
 
 enum OfflineTranslationDiagnostics {
@@ -23,14 +23,8 @@ enum OfflineTranslationDiagnostics {
                 .replacingOccurrences(of: ":", with: "-")
                 + "-\(UUID().uuidString)"
                 + ".json"
-            let sanitizedRecord = OfflineTranslationDiagnosticRecord(
-                createdAt: record.createdAt,
-                languageID: record.languageID,
-                videoDurationSeconds: record.videoDurationSeconds,
-                outcome: record.outcome,
-                stages: record.stages,
-                errorDescription: record.errorDescription.map(sanitizedErrorDescription)
-            )
+            var sanitizedRecord = record
+            sanitizedRecord.errorDescription = record.errorDescription.map(sanitizedErrorDescription)
             let data = try JSONEncoder.diagnostic.encode(sanitizedRecord)
             try data.write(to: directoryURL.appendingPathComponent(fileName), options: .atomic)
             prune()

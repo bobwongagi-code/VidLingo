@@ -179,6 +179,188 @@ final class OfflineTranslationCoordinatorTests: XCTestCase {
         ).isEmpty)
     }
 
+    func testCombinedProductRouteUsesTheExtractedFramesOnceOnSuccess() async throws {
+        let frames = [Data([1]), Data([2]), Data([3])]
+        var extractionCount = 0
+        var combinedFrames: [Data]?
+        var fallbackCount = 0
+        let result = try await OfflineTranslationCoordinator.translateCombinedOutputOrFallback(
+            token: ProcessCancellationToken(timeout: 30),
+            extractFrames: { extractionCount += 1; return frames },
+            translateCombined: { combinedFrames = $0; return ("包袋 / 双肩包", TimedTranscriptTranslation(text: "第一句译文", segments: [])) },
+            fallback: { _ in fallbackCount += 1; return ("", TimedTranscriptTranslation(text: "", segments: [])) }
+        )
+
+        XCTAssertEqual(extractionCount, 1)
+        XCTAssertEqual(combinedFrames, frames)
+        XCTAssertEqual(fallbackCount, 0)
+        XCTAssertEqual(result.0, "包袋 / 双肩包")
+        XCTAssertEqual(result.1.text, "第一句译文")
+    }
+
+    func testInvalidCombinedOutputFallsBackAndReusesTheSameFrames() async throws {
+        let frames = [Data([11]), Data([22]), Data([33])]
+        var extractionCount = 0
+        var combinedFrames: [Data]?
+        var fallbackFrames: [Data]?
+        let result = try await OfflineTranslationCoordinator.translateCombinedOutputOrFallback(
+            token: ProcessCancellationToken(timeout: 30),
+            extractFrames: { extractionCount += 1; return frames },
+            translateCombined: { combinedFrames = $0; throw TimedTranslationParsingError.invalidOutput },
+            fallback: { fallbackFrames = $0; return ("鞋类", TimedTranscriptTranslation(text: "常规流程译文", segments: [])) }
+        )
+
+        XCTAssertEqual(result.0, "鞋类")
+        XCTAssertEqual(result.1.text, "常规流程译文")
+        XCTAssertEqual(extractionCount, 1)
+        XCTAssertEqual(combinedFrames, frames)
+        XCTAssertEqual(fallbackFrames, frames)
+    }
+
+    func testEmptyExtractedFramesAreReusedByTheFallback() async throws {
+        var extractionCount = 0
+        var combinedFrames: [Data]?
+        var fallbackFrames: [Data]?
+        let result = try await OfflineTranslationCoordinator.translateCombinedOutputOrFallback(
+            token: ProcessCancellationToken(timeout: 30),
+            extractFrames: { extractionCount += 1; return [] },
+            translateCombined: { combinedFrames = $0; throw TimedTranslationParsingError.invalidOutput },
+            fallback: { fallbackFrames = $0; return ("鞋类", TimedTranscriptTranslation(text: "常规流程译文", segments: [])) }
+        )
+
+        XCTAssertEqual(result.0, "鞋类")
+        XCTAssertEqual(extractionCount, 1)
+        XCTAssertEqual(combinedFrames, [])
+        XCTAssertEqual(fallbackFrames, [])
+    }
+
+    func testCombinedOutputProviderFallbackUsesTheStandardTranslationRoute() async throws {
+        let frames = [Data([7]), Data([8])]
+        var extractionCount = 0
+        var fallbackFrames: [Data]?
+        let result = try await OfflineTranslationCoordinator.translateCombinedOutputOrFallback(
+            token: ProcessCancellationToken(timeout: 30),
+            extractFrames: { extractionCount += 1; return frames },
+            translateCombined: { _ in throw LLMTranslationError.emptyOutput("Rootify") },
+            fallback: { fallbackFrames = $0; return ("鞋类", TimedTranscriptTranslation(text: "常规流程译文", segments: [])) }
+        )
+
+        XCTAssertEqual(result.1.text, "常规流程译文")
+        XCTAssertEqual(extractionCount, 1)
+        XCTAssertEqual(fallbackFrames, frames)
+    }
+
+    func testNonrecoverableCombinedOutputErrorDoesNotEnterFallback() async {
+        var extractionCount = 0
+        var combinedCount = 0
+        var fallbackCount = 0
+
+        do {
+            _ = try await OfflineTranslationCoordinator.translateCombinedOutputOrFallback(
+                token: ProcessCancellationToken(timeout: 30),
+                extractFrames: { extractionCount += 1; return [Data([1])] },
+                translateCombined: { _ in combinedCount += 1; throw LLMTranslationError.requestFailed(provider: "Rootify", statusCode: 401, message: nil) },
+                fallback: { _ in fallbackCount += 1; return ("", TimedTranscriptTranslation(text: "", segments: [])) }
+            )
+            XCTFail("Expected the provider error to propagate")
+        } catch let error as LLMTranslationError {
+            if case .requestFailed(_, 401, _) = error {
+                // Expected: authentication failures never trigger another model request.
+            } else {
+                XCTFail("Unexpected provider error: \(error)")
+            }
+        } catch {
+            XCTFail("Unexpected error: \(error)")
+        }
+
+        XCTAssertEqual(extractionCount, 1)
+        XCTAssertEqual(combinedCount, 1)
+        XCTAssertEqual(fallbackCount, 0)
+    }
+
+    func testCancellationDuringNonrecoverableCombinedOutputReportsCancellation() async {
+        let token = ProcessCancellationToken(timeout: 30)
+        var fallbackCount = 0
+
+        do {
+            _ = try await OfflineTranslationCoordinator.translateCombinedOutputOrFallback(
+                token: token,
+                extractFrames: { [Data([1])] },
+                translateCombined: { _ in
+                    token.cancel()
+                    throw LLMTranslationError.incompleteResponse("Rootify")
+                },
+                fallback: { _ in
+                    fallbackCount += 1
+                    return ("", TimedTranscriptTranslation(text: "", segments: []))
+                }
+            )
+            XCTFail("Expected cancellation to take precedence over the combined response error")
+        } catch let error as ProcessSupervisorError {
+            XCTAssertEqual(error, .cancelled)
+        } catch {
+            XCTFail("Unexpected error: \(error)")
+        }
+
+        XCTAssertEqual(fallbackCount, 0)
+    }
+
+    func testCancellationDuringRecoverableCombinedOutputStopsFallback() async {
+        let token = ProcessCancellationToken(timeout: 30)
+        var extractionCount = 0
+        var combinedCount = 0
+        var fallbackCount = 0
+
+        do {
+            _ = try await OfflineTranslationCoordinator.translateCombinedOutputOrFallback(
+                token: token,
+                extractFrames: { extractionCount += 1; return [Data([1])] },
+                translateCombined: { _ in combinedCount += 1; token.cancel(); throw TimedTranslationParsingError.invalidOutput },
+                fallback: { _ in fallbackCount += 1; return ("", TimedTranscriptTranslation(text: "", segments: [])) }
+            )
+            XCTFail("Expected cancellation to stop the fallback")
+        } catch let error as ProcessSupervisorError {
+            XCTAssertEqual(error, .cancelled)
+        } catch {
+            XCTFail("Unexpected error: \(error)")
+        }
+
+        XCTAssertEqual(extractionCount, 1)
+        XCTAssertEqual(combinedCount, 1)
+        XCTAssertEqual(fallbackCount, 0)
+    }
+
+    func testFallbackFailurePropagatesWithoutRetryingEitherRoute() async {
+        var extractionCount = 0
+        var combinedCount = 0
+        var fallbackCount = 0
+
+        do {
+            _ = try await OfflineTranslationCoordinator.translateCombinedOutputOrFallback(
+                token: ProcessCancellationToken(timeout: 30),
+                extractFrames: { extractionCount += 1; return [Data([1])] },
+                translateCombined: { _ in combinedCount += 1; throw TimedTranslationParsingError.invalidOutput },
+                fallback: { _ in
+                    fallbackCount += 1
+                    throw LLMTranslationError.requestFailed(provider: "Rootify", statusCode: 500, message: nil)
+                }
+            )
+            XCTFail("Expected the fallback error to propagate")
+        } catch let error as LLMTranslationError {
+            if case .requestFailed(_, 500, _) = error {
+                // Expected: a failed separate translation is not retried.
+            } else {
+                XCTFail("Unexpected provider error: \(error)")
+            }
+        } catch {
+            XCTFail("Unexpected error: \(error)")
+        }
+
+        XCTAssertEqual(extractionCount, 1)
+        XCTAssertEqual(combinedCount, 1)
+        XCTAssertEqual(fallbackCount, 1)
+    }
+
     private func makeRequest(
         videoURL: URL,
         allowsCloudAudioTranscription: Bool,

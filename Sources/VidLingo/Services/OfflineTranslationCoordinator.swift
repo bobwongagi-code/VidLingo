@@ -15,6 +15,9 @@ struct OfflineTranslationRunRequest: Sendable {
     let allowsCloudAudioTranscription: Bool
     let allowsCloudVideoFrames: Bool
     let allowsVisualSalesCopy: Bool
+    fileprivate var translationService: LLMTranslationService {
+        LLMTranslationService(provider: provider, modelName: modelName, customBaseURL: customBaseURL)
+    }
 }
 
 struct OfflineTranslationRunResult: Sendable {
@@ -22,7 +25,6 @@ struct OfflineTranslationRunResult: Sendable {
     let translatedText: String
     let timedSegments: [TimedTranscriptSegment]
     let sourceLanguage: LanguageOption?
-    let sourceDescription: String
     let productContext: String
     let artifactKind: TranscriptArtifactKind?
     let frameData: [Data]
@@ -47,7 +49,6 @@ struct OfflineTranslationCoordinator {
         token: ProcessCancellationToken,
         reportProgress: @escaping ProgressHandler
     ) async throws -> OfflineTranslationRunResult {
-        var audioURL: URL?
         var stageTimings = [OfflineTranslationStageTiming]()
         var detectedLanguageID: String?
         var diagnosticOutcome = "failed"
@@ -60,9 +61,6 @@ struct OfflineTranslationCoordinator {
         }
 
         defer {
-            if let audioURL {
-                OfflineVideoAudioExtractor.removeTemporaryAudio(audioURL)
-            }
             OfflineTranslationDiagnostics.save(OfflineTranslationDiagnosticRecord(
                 createdAt: Date(),
                 languageID: detectedLanguageID,
@@ -85,8 +83,7 @@ struct OfflineTranslationCoordinator {
             videoDurationSeconds = Int(videoDuration.rounded())
             recordStage("mediaPreflight", startedAt: preflightStartedAt)
 
-            guard let audioTrackIndex = preflight.audioTrackIndex else {
-                try token.check()
+            func noSpeechResult() async throws -> OfflineTranslationRunResult {
                 let visualStartedAt = Date()
                 let result = try await generateNoSpeechResult(
                     request: request,
@@ -98,32 +95,33 @@ struct OfflineTranslationCoordinator {
                 diagnosticOutcome = "noEffectiveSpeech"
                 return result
             }
+
+            guard let audioTrackIndex = preflight.audioTrackIndex else {
+                try token.check()
+                return try await noSpeechResult()
+            }
             guard request.allowsCloudAudioTranscription else {
                 throw OfflineVideoTranslationError.cloudAudioConsentRequired
             }
 
             let audioStartedAt = Date()
-            audioURL = try await OfflineVideoAudioExtractor.extractSpeechAudio(
+            let audioURL = try await OfflineVideoAudioExtractor.extractSpeechAudio(
                 from: request.videoURL,
                 videoDuration: videoDuration,
                 audioTrackIndex: audioTrackIndex,
                 token: token
             )
-            guard let audioURL else {
-                throw OfflineVideoTranslationError.audioExtractionFailed("Audio extraction returned no file.")
-            }
+            defer { OfflineVideoAudioExtractor.removeTemporaryAudio(audioURL) }
             recordStage("audioExtraction", startedAt: audioStartedAt)
 
             let transcriptionStartedAt = Date()
-            let transcription = try await transcribe(
-                audioURL: audioURL,
-                videoURL: request.videoURL,
+            try token.check()
+            await reportProgress(AppText.offlineVideoTranscribing(request.videoURL.lastPathComponent))
+            let transcription = try await FunASRTranscriber.transcribe(
+                audioFileURL: audioURL,
                 productContext: request.initialProductContext,
-                languageHint: request.shouldAutoDetectLanguage
-                    ? nil
-                    : FunASRTranscriber.languageCode(for: request.fallbackSource),
                 token: token,
-                reportProgress: reportProgress
+                languageHint: request.shouldAutoDetectLanguage ? nil : FunASRTranscriber.languageCode(for: request.fallbackSource)
             )
             recordStage("transcription", startedAt: transcriptionStartedAt)
             let rawTranscript = transcription.text
@@ -164,50 +162,70 @@ struct OfflineTranslationCoordinator {
                 sourceText,
                 language: sourceLanguage
             ) else {
-                let visualStartedAt = Date()
-                let result = try await generateNoSpeechResult(
-                    request: request,
-                    videoDuration: videoDuration,
-                    token: token,
-                    reportProgress: reportProgress
-                )
-                recordStage("visualFallback", startedAt: visualStartedAt)
-                diagnosticOutcome = "noEffectiveSpeech"
-                return result
+                return try await noSpeechResult()
             }
 
-            let productContextStartedAt = Date()
-            let productContext = try await inferProductContext(
-                sourceText: sourceText,
-                language: sourceLanguage,
-                request: request,
-                token: token,
-                reportProgress: reportProgress
-            )
-            recordStage("productContext", startedAt: productContextStartedAt)
+            func runSeparate(using reusedFrames: [Data]? = nil) async throws -> (String, TimedTranscriptTranslation) {
+                let productContextStartedAt = Date()
+                let productContext = try await inferProductContext(
+                    sourceText: sourceText,
+                    language: sourceLanguage,
+                    request: request,
+                    token: token,
+                    reportProgress: reportProgress,
+                    reusedFrames: reusedFrames
+                )
+                recordStage("productContext", startedAt: productContextStartedAt)
 
-            let translationStartedAt = Date()
-            await reportProgress(AppText.offlineVideoTranslating(request.videoURL.lastPathComponent, provider: request.provider.title))
-            let translation = try await LLMTranslationService().translateTimedTranscript(
-                sourceText,
-                timedSegments: timedSegments,
-                source: sourceLanguage,
-                target: request.target,
-                productContext: productContext,
-                provider: request.provider,
-                modelName: request.modelName,
-                customBaseURL: request.customBaseURL,
-                token: token
-            )
+                let translationStartedAt = Date()
+                await reportProgress(AppText.offlineVideoTranslating(request.videoURL.lastPathComponent, provider: request.provider.title))
+                let translation = try await request.translationService.translateTimedTranscript(
+                    sourceText,
+                    timedSegments: timedSegments,
+                    source: sourceLanguage,
+                    target: request.target,
+                    productContext: productContext,
+                    token: token
+                )
+                recordStage("translation", startedAt: translationStartedAt)
+                return (productContext, translation)
+            }
+
+            let productContext: String
+            let translation: TimedTranscriptTranslation
+            if request.provider == .rootify,
+               request.modelName.trimmingCharacters(in: .whitespacesAndNewlines) == "gpt-5.6-luna",
+               request.shouldInferProductContext,
+               request.initialProductContext.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
+               LLMTranslationService.timedTranslationBatches(timedSegments)?.count == 1 {
+                await reportProgress(AppText.offlineVideoTranslating(request.videoURL.lastPathComponent, provider: request.provider.title))
+                let combinedStartedAt = Date()
+                (productContext, translation) = try await Self.translateCombinedOutputOrFallback(
+                    token: token,
+                    extractFrames: {
+                        try await self.productFrames(request: request, token: token)
+                    },
+                    translateCombined: { frames in
+                        defer { recordStage("productContextAndTranslation", startedAt: combinedStartedAt) }
+                        return try await request.translationService.translateAndIdentifyProduct(
+                            timedSegments, source: sourceLanguage, target: request.target,
+                            fileName: request.videoURL.lastPathComponent, frames: frames, token: token
+                        )
+                    },
+                    fallback: { frames in
+                        try await runSeparate(using: frames)
+                    }
+                )
+            } else {
+                (productContext, translation) = try await runSeparate()
+            }
             let resultSegments = translation.segments.isEmpty ? timedSegments : translation.segments
-            recordStage("translation", startedAt: translationStartedAt)
             diagnosticOutcome = "completed"
             return OfflineTranslationRunResult(
                 sourceText: sourceText,
                 translatedText: translation.text,
                 timedSegments: resultSegments,
                 sourceLanguage: sourceLanguage,
-                sourceDescription: AppText.funASRSource,
                 productContext: productContext,
                 artifactKind: .transcriptionTranslation,
                 frameData: []
@@ -234,7 +252,7 @@ struct OfflineTranslationCoordinator {
         }
         let seconds = duration.map(CMTimeGetSeconds) ?? 0
         guard seconds.isFinite, seconds > 0 else { return "" }
-        return String(format: "%d:%02d", Int(seconds.rounded()) / 60, Int(seconds.rounded()) % 60)
+        return durationText(seconds)
     }
 
     static func previewMetadata(for videoURL: URL) async -> OfflineVideoPreviewMetadata {
@@ -273,47 +291,27 @@ struct OfflineTranslationCoordinator {
         return language
     }
 
-    private func transcribe(
-        audioURL: URL,
-        videoURL: URL,
-        productContext: String,
-        languageHint: String?,
-        token: ProcessCancellationToken,
-        reportProgress: @escaping ProgressHandler
-    ) async throws -> FunASRTranscription {
-        try token.check()
-        await reportProgress(AppText.offlineVideoTranscribing(videoURL.lastPathComponent))
-        let transcription = try await FunASRTranscriber.transcribe(
-            audioFileURL: audioURL,
-            productContext: productContext,
-            token: token,
-            languageHint: languageHint
-        )
-        return transcription
-    }
-
     private func generateNoSpeechResult(
         request: OfflineTranslationRunRequest,
         videoDuration: Double,
         token: ProcessCancellationToken,
         reportProgress: @escaping ProgressHandler
     ) async throws -> OfflineTranslationRunResult {
-        let sourceText = AppText.noEffectiveSpeech
+        let noSpeech = OfflineTranslationRunResult(
+            sourceText: AppText.noEffectiveSpeech,
+            translatedText: AppText.noEffectiveSpeechDescription,
+            timedSegments: [],
+            sourceLanguage: nil,
+            productContext: request.initialProductContext,
+            artifactKind: nil,
+            frameData: []
+        )
         let supportsVision = LLMTranslationService.supportsProductContextFrames(
             provider: request.provider,
             modelName: request.modelName
         )
         guard request.allowsVisualSalesCopy, request.allowsCloudVideoFrames, supportsVision else {
-            return OfflineTranslationRunResult(
-                sourceText: sourceText,
-                translatedText: AppText.noEffectiveSpeechDescription,
-                timedSegments: [],
-                sourceLanguage: nil,
-                sourceDescription: AppText.funASRSource,
-                productContext: request.initialProductContext,
-                artifactKind: nil,
-                frameData: []
-            )
+            return noSpeech
         }
 
         await reportProgress(AppText.generatingVisualSalesCopy(request.videoURL.lastPathComponent))
@@ -322,50 +320,35 @@ struct OfflineTranslationCoordinator {
             token: token
         )
         guard !frames.isEmpty else {
-            return OfflineTranslationRunResult(
-                sourceText: sourceText,
-                translatedText: AppText.noEffectiveSpeechDescription,
-                timedSegments: [],
-                sourceLanguage: nil,
-                sourceDescription: AppText.funASRSource,
-                productContext: request.initialProductContext,
-                artifactKind: nil,
-                frameData: []
-            )
+            return noSpeech
         }
         do {
-            let visualCopy = try await LLMTranslationService().generateVisualSalesCopy(
+            let visualCopy = try await request.translationService.generateVisualSalesCopy(
                 fileName: request.videoURL.lastPathComponent,
                 durationText: Self.durationText(videoDuration),
                 productContext: request.initialProductContext,
                 frameJPEGData: frames,
-                provider: request.provider,
-                modelName: request.modelName,
-                customBaseURL: request.customBaseURL,
                 token: token
             )
             return OfflineTranslationRunResult(
-                sourceText: sourceText,
+                sourceText: noSpeech.sourceText,
                 translatedText: "\(AppText.visualSalesCopyNotice)\n\n\(visualCopy)",
                 timedSegments: [],
                 sourceLanguage: nil,
-                sourceDescription: AppText.funASRSource,
                 productContext: request.initialProductContext,
                 artifactKind: .visualGeneratedCopy,
                 frameData: frames
             )
         } catch let error as LLMTranslationError where error.allowsVisionFallback {
-            return OfflineTranslationRunResult(
-                sourceText: sourceText,
-                translatedText: AppText.noEffectiveSpeechDescription,
-                timedSegments: [],
-                sourceLanguage: nil,
-                sourceDescription: AppText.funASRSource,
-                productContext: request.initialProductContext,
-                artifactKind: nil,
-                frameData: []
-            )
+            return noSpeech
         }
+    }
+
+    private func productFrames(request: OfflineTranslationRunRequest, token: ProcessCancellationToken) async throws -> [Data] {
+        guard request.allowsCloudVideoFrames,
+              LLMTranslationService.supportsProductContextFrames(provider: request.provider, modelName: request.modelName)
+        else { return [] }
+        return try await OfflineVideoFrameExtractor.extractProductContextFrames(from: request.videoURL, token: token, maximumFrames: 3)
     }
 
     private func inferProductContext(
@@ -373,7 +356,8 @@ struct OfflineTranslationCoordinator {
         language: LanguageOption,
         request: OfflineTranslationRunRequest,
         token: ProcessCancellationToken,
-        reportProgress: @escaping ProgressHandler
+        reportProgress: @escaping ProgressHandler,
+        reusedFrames: [Data]? = nil
     ) async throws -> String {
         var productContext = request.initialProductContext.trimmingCharacters(in: .whitespacesAndNewlines)
         guard request.shouldInferProductContext,
@@ -384,22 +368,18 @@ struct OfflineTranslationCoordinator {
 
         try token.check()
         await reportProgress(AppText.inferringProductContext(request.videoURL.lastPathComponent))
-        let frameData = request.allowsCloudVideoFrames
-            && LLMTranslationService.supportsProductContextFrames(
-                provider: request.provider,
-                modelName: request.modelName
-            )
-            ? try await OfflineVideoFrameExtractor.extractProductContextFrames(from: request.videoURL, token: token)
-            : []
+        let frameData: [Data]
+        if let reusedFrames {
+            frameData = reusedFrames
+        } else {
+            frameData = try await productFrames(request: request, token: token)
+        }
         do {
-            let inferred = try await LLMTranslationService().inferProductContext(
+            let inferred = try await request.translationService.inferProductContext(
                 from: sourceText,
                 fileName: request.videoURL.lastPathComponent,
                 frameJPEGData: frameData,
                 source: language,
-                provider: request.provider,
-                modelName: request.modelName,
-                customBaseURL: request.customBaseURL,
                 token: token
             )
             if !inferred.isEmpty, inferred != AppText.unknownProductContext {
@@ -409,6 +389,31 @@ struct OfflineTranslationCoordinator {
             // 视觉能力不兼容时保留空商品类型，认证、额度和超时继续抛给界面。
         }
         return productContext
+    }
+
+    static func translateCombinedOutputOrFallback(
+        token: ProcessCancellationToken,
+        extractFrames: () async throws -> [Data],
+        translateCombined: ([Data]) async throws -> (String, TimedTranscriptTranslation),
+        fallback: ([Data]) async throws -> (String, TimedTranscriptTranslation)
+    ) async throws -> (String, TimedTranscriptTranslation) {
+        try token.check()
+        let frames = try await extractFrames()
+        try token.check()
+        do {
+            let combined = try await translateCombined(frames)
+            try token.check()
+            return combined
+        } catch {
+            try token.check()
+            guard error is TimedTranslationParsingError
+                    || (error as? LLMTranslationError)?.allowsCombinedOutputFallback == true else {
+                throw error
+            }
+        }
+        let result = try await fallback(frames)
+        try token.check()
+        return result
     }
 
     static func preflightVideo(_ videoURL: URL, token: ProcessCancellationToken) async throws -> OfflineVideoPreflight {

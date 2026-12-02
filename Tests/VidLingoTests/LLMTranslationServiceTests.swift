@@ -133,6 +133,20 @@ final class LLMTranslationServiceTests: XCTestCase {
         assertInvalidTimedTranslation(#"{"segments":[{"id":1,"translation":" "},{"id":2,"translation":"第二句"}]}"#)
     }
 
+    func testCombinedProductAndTranslationPreservesTheTimeline() throws {
+        let output = #"{"productContext":"包袋 / 双肩包","segments":[{"id":2,"translation":"第二句"},{"id":1,"translation":"第一句"}]}"#
+        let (product, result) = try LLMTranslationService.parseProductTranslation(output, segments: makeTimedSegments())
+        XCTAssertEqual(product, "包袋 / 双肩包")
+        XCTAssertEqual(result.text, "第一句\n第二句")
+        XCTAssertEqual(result.segments.map(\.startMilliseconds), [0, 1_000])
+        for invalid in [
+            #"{"segments":[{"id":1,"translation":"第一句"},{"id":2,"translation":"第二句"}]}"#,
+            #"{"productContext":"双肩包","segments":[{"id":1,"translation":"第一句"}]}"#
+        ] {
+            XCTAssertThrowsError(try LLMTranslationService.parseProductTranslation(invalid, segments: makeTimedSegments()))
+        }
+    }
+
     private func assertInvalidTimedTranslation(
         _ output: String,
         file: StaticString = #filePath,

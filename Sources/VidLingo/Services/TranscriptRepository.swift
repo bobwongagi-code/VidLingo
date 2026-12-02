@@ -74,10 +74,6 @@ struct TranscriptRepository {
         sourceText: String,
         translatedText: String
     ) throws -> String {
-        guard let translationFileURL = transcript.translationFileURL else {
-            throw TranscriptRepositoryError.translationMissing
-        }
-
         let oldManifest = transcript.manifest
         let timedSegments = transcript.timedSegments
         guard oldManifest?.timelineFileName == nil || !timedSegments.isEmpty else {
@@ -118,7 +114,7 @@ struct TranscriptRepository {
             } else {
                 try FilePairTransaction.retire(
                     sourceURL: transcript.sourceFileURL,
-                    translationURL: translationFileURL,
+                    translationURL: transcript.translationFileURL,
                     fileManager: fileManager
                 )
             }
@@ -135,15 +131,11 @@ struct TranscriptRepository {
         if transcript.manifest != nil {
             try fileManager.removeItem(at: transcript.sourceFileURL.deletingLastPathComponent())
         } else {
-            if let translationFileURL = transcript.translationFileURL {
-                try FilePairTransaction.retire(
-                    sourceURL: transcript.sourceFileURL,
-                    translationURL: translationFileURL,
-                    fileManager: fileManager
-                )
-            } else {
-                try fileManager.removeItem(at: transcript.sourceFileURL)
-            }
+            try FilePairTransaction.retire(
+                sourceURL: transcript.sourceFileURL,
+                translationURL: transcript.translationFileURL,
+                fileManager: fileManager
+            )
         }
     }
 
@@ -275,14 +267,11 @@ struct TranscriptDeletionResult: Sendable, Equatable {
 }
 
 enum TranscriptRepositoryError: LocalizedError, Equatable {
-    case translationMissing
     case timelineUnavailable
     case savedButRetirementFailed(recordID: String, message: String)
 
     var errorDescription: String? {
         switch self {
-        case .translationMissing:
-            AppText.translationMissing
         case .timelineUnavailable:
             "原字幕无法读取。请打开保存文件夹检查字幕文件，再重新打开资料库。"
         case let .savedButRetirementFailed(_, message):

@@ -63,9 +63,7 @@ struct SidebarView: View {
             Toggle(AppText.visualSalesCopyConsent, isOn: $session.allowsVisualSalesCopy)
                 .disabled(session.isOfflineVideoProcessing)
         }
-        .padding(14)
-        .frame(maxWidth: .infinity, alignment: .leading)
-        .background(.regularMaterial, in: RoundedRectangle(cornerRadius: 14, style: .continuous))
+        .sidebarCard()
     }
 
     private var appHeader: some View {
@@ -83,9 +81,7 @@ struct SidebarView: View {
                     .foregroundStyle(.secondary)
             }
         }
-        .padding(14)
-        .frame(maxWidth: .infinity, alignment: .leading)
-        .background(.regularMaterial, in: RoundedRectangle(cornerRadius: 14, style: .continuous))
+        .sidebarCard()
     }
 
     private var languageSection: some View {
@@ -116,9 +112,7 @@ struct SidebarView: View {
                     .foregroundStyle(.secondary)
             }
         }
-        .padding(14)
-        .frame(maxWidth: .infinity, alignment: .leading)
-        .background(.regularMaterial, in: RoundedRectangle(cornerRadius: 14, style: .continuous))
+        .sidebarCard()
     }
 
     private var modelSection: some View {
@@ -201,9 +195,7 @@ struct SidebarView: View {
                 }
             }
         }
-        .padding(14)
-        .frame(maxWidth: .infinity, alignment: .leading)
-        .background(.regularMaterial, in: RoundedRectangle(cornerRadius: 14, style: .continuous))
+        .sidebarCard()
     }
 
     private var librarySection: some View {
@@ -216,32 +208,27 @@ struct SidebarView: View {
                 .font(.caption)
                 .foregroundStyle(.secondary)
 
-            Button {
-                isLibraryPresented = true
-            } label: {
-                Label(AppText.manageSavedTranscripts, systemImage: "tray.full")
-                    .frame(maxWidth: .infinity)
-            }
-            .buttonStyle(.bordered)
-
-            Button {
-                session.openTranscriptsFolder()
-            } label: {
-                Label(AppText.openSaveFolder, systemImage: "folder")
-                    .frame(maxWidth: .infinity)
-            }
-            .buttonStyle(.bordered)
-
-            Button {
-                session.clearDiagnostics()
-            } label: {
-                Label(AppText.clearDiagnostics, systemImage: "waveform.path.ecg")
-                    .frame(maxWidth: .infinity)
-            }
-            .buttonStyle(.bordered)
+            libraryButton(AppText.manageSavedTranscripts, icon: "tray.full") { isLibraryPresented = true }
+            libraryButton(AppText.openSaveFolder, icon: "folder", action: session.openTranscriptsFolder)
+            libraryButton(AppText.clearDiagnostics, icon: "waveform.path.ecg", action: session.clearDiagnostics)
         }
-        .padding(14)
-        .frame(maxWidth: .infinity, alignment: .leading)
-        .background(.regularMaterial, in: RoundedRectangle(cornerRadius: 14, style: .continuous))
+        .sidebarCard()
+    }
+    private func libraryButton(_ title: String, icon: String, action: @escaping () -> Void) -> some View {
+        Button(action: action) {
+            Label(title, systemImage: icon)
+                .frame(maxWidth: .infinity)
+        }
+        .buttonStyle(.bordered)
+    }
+
+}
+
+private extension View {
+    func sidebarCard() -> some View {
+        self
+            .padding(14)
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .background(.regularMaterial, in: RoundedRectangle(cornerRadius: 14, style: .continuous))
     }
 }
