@@ -278,6 +278,33 @@ final class OfflineTranslationCoordinatorTests: XCTestCase {
         XCTAssertEqual(fallbackCount, 0)
     }
 
+    func testCancellationDuringNonrecoverableCombinedOutputReportsCancellation() async {
+        let token = ProcessCancellationToken(timeout: 30)
+        var fallbackCount = 0
+
+        do {
+            _ = try await OfflineTranslationCoordinator.translateCombinedOutputOrFallback(
+                token: token,
+                extractFrames: { [Data([1])] },
+                translateCombined: { _ in
+                    token.cancel()
+                    throw LLMTranslationError.incompleteResponse("Rootify")
+                },
+                fallback: { _ in
+                    fallbackCount += 1
+                    return ("", TimedTranscriptTranslation(text: "", segments: []))
+                }
+            )
+            XCTFail("Expected cancellation to take precedence over the combined response error")
+        } catch let error as ProcessSupervisorError {
+            XCTAssertEqual(error, .cancelled)
+        } catch {
+            XCTFail("Unexpected error: \(error)")
+        }
+
+        XCTAssertEqual(fallbackCount, 0)
+    }
+
     func testCancellationDuringRecoverableCombinedOutputStopsFallback() async {
         let token = ProcessCancellationToken(timeout: 30)
         var extractionCount = 0

@@ -404,10 +404,12 @@ struct OfflineTranslationCoordinator {
             let combined = try await translateCombined(frames)
             try token.check()
             return combined
-        } catch TimedTranslationParsingError.invalidOutput {
+        } catch {
             try token.check()
-        } catch let error as LLMTranslationError where error.allowsCombinedOutputFallback {
-            try token.check()
+            guard error is TimedTranslationParsingError
+                    || (error as? LLMTranslationError)?.allowsCombinedOutputFallback == true else {
+                throw error
+            }
         }
         let result = try await fallback(frames)
         try token.check()
