@@ -6,13 +6,15 @@ final class FunASRTranscriberTests: XCTestCase {
     func testParsesNestedFunASRResponse() throws {
         let data = Data(#"{"output":{"output":{"sentence":{"text":"泰语口播"}},"text":"备用文本"}}"#.utf8)
 
-        XCTAssertEqual(try FunASRTranscriber.recognizedText(from: data), "泰语口播")
+        XCTAssertEqual(try FunASRTranscriber.transcription(fromJSONData: data).text, "备用文本")
+        let sentenceOnly = Data(#"{"output":{"output":{"sentence":{"text":"泰语口播"}}}}"#.utf8)
+        XCTAssertEqual(try FunASRTranscriber.transcription(fromJSONData: sentenceOnly).text, "泰语口播")
     }
 
     func testParsesTopLevelFunASRText() throws {
         let data = Data(#"{"text":"顶层口播文本","sentence":{"text":"当前句子"}}"#.utf8)
 
-        XCTAssertEqual(try FunASRTranscriber.recognizedText(from: data), "当前句子")
+        XCTAssertEqual(try FunASRTranscriber.transcription(fromJSONData: data).text, "顶层口播文本")
     }
 
     func testBuildsAudioRequestWithProductContext() throws {

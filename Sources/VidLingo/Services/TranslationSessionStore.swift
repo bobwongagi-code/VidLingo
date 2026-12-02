@@ -24,9 +24,7 @@ final class TranslationSessionStore {
     var sourceLanguage = LanguageOption.english {
         didSet { persistSelectedSettings() }
     }
-    var targetLanguage = LanguageOption(id: "zh-CN", title: "Chinese Simplified", locale: Locale(identifier: "zh-CN")) {
-        didSet { persistSelectedSettings() }
-    }
+    private let targetLanguage = LanguageOption.simplifiedChinese
     var isSourceAutoDetectionEnabled = true {
         didSet { persistSelectedSettings() }
     }
@@ -80,8 +78,7 @@ final class TranslationSessionStore {
         didSet { persistSelectedSettings() }
     }
     var statusMessage = AppText.ready
-    var transcriptionSourceDescription = AppText.originalDescription
-    var lines: [CaptionLine] = []
+    private(set) var transcript: (sourceText: String, translatedText: String)?
     var timedSegments: [TimedTranscriptSegment] = []
     var offlineVideoProductContext = ""
     var offlineVideoURL: URL?
@@ -95,30 +92,6 @@ final class TranslationSessionStore {
     var savedDraftSourceText = ""
     var savedDraftTranslationText = ""
     private var draftTextByTranscriptID: [String: (source: String, translation: String)] = [:]
-
-    var offlineVideoExecutionPlan: String {
-        var steps = ["本地提取音频"]
-        if allowsCloudAudioTranscription {
-            steps.append("上传口播音频到 Fun-ASR \(FunASRTranscriber.modelName) 完整转写，按词级时间戳在本地分段（1 次云端调用，可能产生费用）")
-        } else {
-            steps.append("等待允许上传音频到 Fun-ASR")
-        }
-        if isSourceAutoDetectionEnabled {
-            steps.append("根据转写文本自动识别口播语言")
-        }
-        let supportsVision = LLMTranslationService.supportsProductContextFrames(
-            provider: translationProvider,
-            modelName: translationModelName
-        )
-        if allowsCloudVideoFrames && supportsVision {
-            steps.append("上传视频截图到 \(translationProvider.title) \(translationModelName) 做商品识别（1 次视觉调用，可能产生费用）")
-        }
-        if allowsVisualSalesCopy && allowsCloudVideoFrames && supportsVision {
-            steps.append("无口播时，再用同一组截图调用视觉模型分析并生成文案（2 次视觉调用，可能产生费用）")
-        }
-        steps.append("调用 \(translationProvider.title) \(translationModelName) 翻译为简体中文（1 次云端调用，可能产生费用）")
-        return steps.joined(separator: "；")
-    }
 
     var offlineTranslationConfigurationWarning: String? {
         if offlineVideoHasAudio == false {
@@ -174,9 +147,8 @@ final class TranslationSessionStore {
     }
 
     func selectOfflineVideo(_ videoURL: URL) {
-        lines.removeAll()
+        transcript = nil
         timedSegments.removeAll()
-        transcriptionSourceDescription = AppText.originalDescription
         offlineVideoProductContext = ""
         offlineVideoURL = videoURL
         offlineVideoFileName = videoURL.lastPathComponent
@@ -212,7 +184,7 @@ final class TranslationSessionStore {
         statusMessage = AppText.offlineVideoCancelled
     }
 
-    func translateOfflineShortVideo(_ videoURL: URL) {
+    private func translateOfflineShortVideo(_ videoURL: URL) {
         guard !isOfflineVideoProcessing else { return }
         guard offlineTranslationConfigurationWarning == nil else {
             statusMessage = offlineTranslationConfigurationWarning ?? AppText.translationInvalidResponse
@@ -220,7 +192,8 @@ final class TranslationSessionStore {
         }
 
         // 快照当前设置，避免任务运行中用户改动影响结果。
-        let params = TranslationParams(
+        let request = OfflineTranslationRunRequest(
+            videoURL: videoURL,
             fallbackSource: sourceLanguage,
             target: targetLanguage,
             initialProductContext: offlineVideoProductContext,
@@ -240,9 +213,8 @@ final class TranslationSessionStore {
         offlineVideoURL = videoURL
         offlineVideoFileName = videoURL.lastPathComponent
         isOfflineVideoProcessing = true
-        lines.removeAll()
+        transcript = nil
         timedSegments.removeAll()
-        transcriptionSourceDescription = AppText.originalDescription
         statusMessage = AppText.offlineVideoExtractingAudio(videoURL.lastPathComponent)
 
         let task = Task { @MainActor in
@@ -256,20 +228,7 @@ final class TranslationSessionStore {
             do {
                 offlineVideoDurationText = await OfflineTranslationCoordinator.formattedVideoDuration(for: videoURL)
                 let result = try await OfflineTranslationCoordinator().run(
-                    request: OfflineTranslationRunRequest(
-                        videoURL: videoURL,
-                        fallbackSource: params.fallbackSource,
-                        target: params.target,
-                        initialProductContext: params.initialProductContext,
-                        provider: params.provider,
-                        modelName: params.modelName,
-                        customBaseURL: params.customBaseURL,
-                        shouldAutoDetectLanguage: params.shouldAutoDetectLanguage,
-                        shouldInferProductContext: params.shouldInferProductContext,
-                        allowsCloudAudioTranscription: params.allowsCloudAudioTranscription,
-                        allowsCloudVideoFrames: params.allowsCloudVideoFrames,
-                        allowsVisualSalesCopy: params.allowsVisualSalesCopy
-                    ),
+                    request: request,
                     token: token,
                     reportProgress: { message in
                         await MainActor.run {
@@ -277,31 +236,14 @@ final class TranslationSessionStore {
                         }
                     }
                 )
-                transcriptionSourceDescription = result.sourceDescription
                 if !result.productContext.isEmpty {
                     offlineVideoProductContext = result.productContext
                 }
                 try token.check()
                 timedSegments = result.timedSegments
-                lines = [CaptionLine(
-                    sourceText: result.sourceText,
-                    translatedText: result.translatedText,
-                    translatedSourceText: result.sourceText,
-                    createdAt: Date(),
-                    isFinal: true,
-                    revision: 2
-                )]
+                transcript = (result.sourceText, result.translatedText)
                 if let kind = result.artifactKind {
-                    try saveOfflineVideoTranscript(
-                        sourceText: result.sourceText,
-                        translatedText: result.translatedText,
-                        sourceLanguage: result.sourceLanguage,
-                        params: params,
-                        kind: kind,
-                        frameData: result.frameData,
-                        videoFileName: videoURL.lastPathComponent,
-                        timedSegments: result.timedSegments
-                    )
+                    try saveOfflineVideoTranscript(result, request: request, kind: kind)
                 }
                 statusMessage = AppText.offlineVideoComplete(videoURL.lastPathComponent)
             } catch ProcessSupervisorError.cancelled {
@@ -317,94 +259,56 @@ final class TranslationSessionStore {
         processingTask = task
     }
 
-    // MARK: - Pipeline 参数快照
-
-    private struct TranslationParams {
-        let fallbackSource: LanguageOption
-        let target: LanguageOption
-        let initialProductContext: String
-        let provider: TranslationProviderID
-        let modelName: String
-        let customBaseURL: String
-        let shouldAutoDetectLanguage: Bool
-        let shouldInferProductContext: Bool
-        let allowsCloudAudioTranscription: Bool
-        let allowsCloudVideoFrames: Bool
-        let allowsVisualSalesCopy: Bool
-    }
-
     func clearProductContext() {
         guard !isOfflineVideoProcessing else { return }
         offlineVideoProductContext = ""
     }
 
     func saveTranslationAPIKey(_ key: String) {
-        let provider = translationProvider
-        let customEndpoint = provider == .custom ? validatedCustomTranslationEndpoint : nil
-        guard provider != .custom || customEndpoint != nil else {
-            translationAPIKeyAvailability = .missing
-            statusMessage = AppText.translationEndpointInvalid
-            return
-        }
-        do {
-            try TranslationAPIKeyStore.saveAPIKey(
-                key,
-                for: provider,
-                customEndpoint: customEndpoint
-            )
-            translationAPIKeyAvailability = .configured
-            statusMessage = AppText.translationAPIKeySaved(provider.title)
-        } catch let error as TranslationAPIKeyStoreError {
-            translationAPIKeyAvailability = error.availability
-            statusMessage = error.localizedDescription
-        } catch {
-            statusMessage = error.localizedDescription
-        }
+        updateTranslationAPIKey(key)
     }
 
     func removeTranslationAPIKey() {
+        updateTranslationAPIKey(nil)
+    }
+
+    func saveFunASRAPIKey(_ key: String) {
+        updateAPIKey(key, service: FunASRConfiguration.keychainService, name: "Fun-ASR", availability: \.funASRAPIKeyAvailability)
+    }
+
+    func removeFunASRAPIKey() {
+        updateAPIKey(nil, service: FunASRConfiguration.keychainService, name: "Fun-ASR", availability: \.funASRAPIKeyAvailability)
+    }
+
+    private func updateTranslationAPIKey(_ key: String?) {
         let provider = translationProvider
-        let customEndpoint = provider == .custom ? validatedCustomTranslationEndpoint : nil
-        guard provider != .custom || customEndpoint != nil else {
+        let endpoint = provider == .custom ? validatedCustomTranslationEndpoint : nil
+        guard let service = try? TranslationAPIKeyStore.keychainService(for: provider, customEndpoint: endpoint) else {
             translationAPIKeyAvailability = .missing
             statusMessage = AppText.translationEndpointInvalid
             return
         }
-        do {
-            try TranslationAPIKeyStore.deleteAPIKey(
-                for: provider,
-                customEndpoint: customEndpoint
-            )
-            translationAPIKeyAvailability = .missing
-            statusMessage = AppText.translationAPIKeyRemoved(provider.title)
-        } catch let error as TranslationAPIKeyStoreError {
-            translationAPIKeyAvailability = error.availability
-            statusMessage = error.localizedDescription
-        } catch {
-            statusMessage = error.localizedDescription
-        }
+        updateAPIKey(key, service: service, name: provider.title, availability: \.translationAPIKeyAvailability)
     }
 
-    func saveFunASRAPIKey(_ key: String) {
+    private func updateAPIKey(
+        _ key: String?,
+        service: String,
+        name: String,
+        availability: ReferenceWritableKeyPath<TranslationSessionStore, KeychainAvailability>
+    ) {
         do {
-            try TranslationAPIKeyStore.saveAPIKey(key, service: FunASRConfiguration.keychainService)
-            funASRAPIKeyAvailability = .configured
-            statusMessage = AppText.translationAPIKeySaved("Fun-ASR")
+            if let key {
+                try TranslationAPIKeyStore.saveAPIKey(key, service: service)
+                self[keyPath: availability] = .configured
+                statusMessage = AppText.translationAPIKeySaved(name)
+            } else {
+                try TranslationAPIKeyStore.deleteAPIKey(service: service)
+                self[keyPath: availability] = .missing
+                statusMessage = AppText.translationAPIKeyRemoved(name)
+            }
         } catch let error as TranslationAPIKeyStoreError {
-            funASRAPIKeyAvailability = error.availability
-            statusMessage = error.localizedDescription
-        } catch {
-            statusMessage = error.localizedDescription
-        }
-    }
-
-    func removeFunASRAPIKey() {
-        do {
-            try TranslationAPIKeyStore.deleteAPIKey(service: FunASRConfiguration.keychainService)
-            funASRAPIKeyAvailability = .missing
-            statusMessage = AppText.translationAPIKeyRemoved("Fun-ASR")
-        } catch let error as TranslationAPIKeyStoreError {
-            funASRAPIKeyAvailability = error.availability
+            self[keyPath: availability] = error.availability
             statusMessage = error.localizedDescription
         } catch {
             statusMessage = error.localizedDescription
@@ -465,7 +369,7 @@ final class TranslationSessionStore {
     private func rememberSelectedDraftText() {
         guard let transcript = selectedSavedTranscript else { return }
         if savedDraftSourceText == transcript.sourceText,
-           savedDraftTranslationText == transcript.translatedText ?? "" {
+           savedDraftTranslationText == transcript.translatedText {
             draftTextByTranscriptID.removeValue(forKey: transcript.id)
         } else {
             draftTextByTranscriptID[transcript.id] = (savedDraftSourceText, savedDraftTranslationText)
@@ -475,7 +379,7 @@ final class TranslationSessionStore {
     private func restoreDraftText(for transcript: SavedTranscript) {
         let draft = draftTextByTranscriptID[transcript.id]
         savedDraftSourceText = draft?.source ?? transcript.sourceText
-        savedDraftTranslationText = draft?.translation ?? transcript.translatedText ?? ""
+        savedDraftTranslationText = draft?.translation ?? transcript.translatedText
     }
 
     func saveSelectedTranscriptEdits() {
@@ -541,31 +445,24 @@ final class TranslationSessionStore {
             : AppText.deleteSomeTranscriptsFailed(result.failedIDs.count)
     }
 
-    @discardableResult
     private func saveOfflineVideoTranscript(
-        sourceText: String,
-        translatedText: String,
-        sourceLanguage: LanguageOption?,
-        params: TranslationParams,
-        kind: TranscriptArtifactKind,
-        frameData: [Data] = [],
-        videoFileName: String,
-        timedSegments: [TimedTranscriptSegment] = []
-    ) throws -> PublishedTranscriptArtifact {
-        let artifact = try transcriptRepository.publish(
-            sourceText: sourceText,
-            translatedText: translatedText,
-            sourceLanguage: sourceLanguage,
-            targetLanguage: params.target,
-            provider: params.provider,
-            modelName: params.modelName,
-            videoFileName: videoFileName,
+        _ result: OfflineTranslationRunResult,
+        request: OfflineTranslationRunRequest,
+        kind: TranscriptArtifactKind
+    ) throws {
+        _ = try transcriptRepository.publish(
+            sourceText: result.sourceText,
+            translatedText: result.translatedText,
+            sourceLanguage: result.sourceLanguage,
+            targetLanguage: request.target,
+            provider: request.provider,
+            modelName: request.modelName,
+            videoFileName: request.videoURL.lastPathComponent,
             kind: kind,
-            frameData: frameData,
-            timedSegments: timedSegments
+            frameData: result.frameData,
+            timedSegments: result.timedSegments
         )
         try reloadSavedTranscripts()
-        return artifact
     }
 
     private func reloadSavedTranscripts() throws {
@@ -585,8 +482,6 @@ final class TranslationSessionStore {
            let language = LanguageOption.supported.first(where: { $0.id == sourceLanguageID }) {
             sourceLanguage = language
         }
-        targetLanguage = LanguageOption.supported.first(where: { $0.id == "zh-CN" })
-            ?? LanguageOption(id: "zh-CN", title: "Chinese Simplified", locale: Locale(identifier: "zh-CN"))
         if defaults.object(forKey: SettingsKey.isSourceAutoDetectionEnabled) != nil {
             isSourceAutoDetectionEnabled = defaults.bool(forKey: SettingsKey.isSourceAutoDetectionEnabled)
         }
@@ -598,11 +493,7 @@ final class TranslationSessionStore {
             translationProvider = provider
         }
         let storedCustomEndpoint = defaults.string(forKey: SettingsKey.customTranslationBaseURL) ?? ""
-        let allowLocalHTTP = ProcessInfo.processInfo.environment["VIDLINGO_ALLOW_LOCAL_HTTP"] == "1"
-        customTranslationBaseURL = (try? EndpointValidator.validate(
-            storedCustomEndpoint,
-            allowLoopbackHTTP: allowLocalHTTP
-        ).url.absoluteString) ?? ""
+        customTranslationBaseURL = Self.validatedCustomEndpoint(from: storedCustomEndpoint)?.url.absoluteString ?? ""
         translationModelName = storedTranslationModelName(for: translationProvider)
     }
 
@@ -668,12 +559,7 @@ final class TranslationSessionStore {
         defaults.set(allowsCloudVideoFrames, forKey: SettingsKey.allowsCloudVideoFrames)
         defaults.set(allowsVisualSalesCopy, forKey: SettingsKey.allowsVisualSalesCopy)
         defaults.set(translationProvider.rawValue, forKey: SettingsKey.translationProviderID)
-        let allowLocalHTTP = ProcessInfo.processInfo.environment["VIDLINGO_ALLOW_LOCAL_HTTP"] == "1"
-        let persistedCustomEndpoint = (try? EndpointValidator.validate(
-            customTranslationBaseURL,
-            allowLoopbackHTTP: allowLocalHTTP
-        ).url.absoluteString) ?? ""
-        defaults.set(persistedCustomEndpoint, forKey: SettingsKey.customTranslationBaseURL)
+        defaults.set(validatedCustomTranslationEndpoint?.url.absoluteString ?? "", forKey: SettingsKey.customTranslationBaseURL)
     }
 
     private func persistTranslationModelName() {

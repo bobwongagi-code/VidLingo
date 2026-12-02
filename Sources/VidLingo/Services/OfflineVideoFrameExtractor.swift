@@ -5,7 +5,8 @@ import Foundation
 enum OfflineVideoFrameExtractor {
     static func extractProductContextFrames(
         from videoURL: URL,
-        token: ProcessCancellationToken
+        token: ProcessCancellationToken,
+        maximumFrames: Int = 12
     ) async throws -> [Data] {
         let task: Task<[Data], Error> = Task.detached(priority: .utility) {
             try token.check()
@@ -38,6 +39,7 @@ enum OfflineVideoFrameExtractor {
                     if let cgImage = try await cgImage(from: generatorBox, at: time, token: token),
                        let data = jpegData(from: cgImage) {
                         frames.append(data)
+                        if frames.count == maximumFrames { break }
                     }
                 } catch {
                     try Self.rethrowFatalFrameReadError(error)

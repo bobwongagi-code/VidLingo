@@ -343,7 +343,7 @@ private struct TranscriptResultView: View {
     private var displayState: TranscriptResultDisplayState {
         TranscriptResultDisplayState.resolve(
             isProcessing: session.isOfflineVideoProcessing,
-            hasResult: session.lines.last != nil,
+            hasResult: session.transcript != nil,
             hasVideo: session.offlineVideoURL != nil
         )
     }
@@ -353,21 +353,21 @@ private struct TranscriptResultView: View {
         case .processing:
             ProcessingResultPane(statusMessage: session.statusMessage)
         case .completed:
-            if let line = session.lines.last {
+            if let transcript = session.transcript {
                 if !session.timedSegments.isEmpty {
                     TimelineTranscriptPane(
                         segments: session.timedSegments,
-                        fallbackTranslation: line.translatedText,
+                        fallbackTranslation: transcript.translatedText,
                         seekPreview: seekPreview
                     )
                 } else {
                     HStack(alignment: .top, spacing: 16) {
                         TranscriptPane(
                             title: AppText.original,
-                            description: session.transcriptionSourceDescription,
-                            text: line.sourceText
+                            description: AppText.originalDescription,
+                            text: transcript.sourceText
                         )
-                        TranscriptPane(title: AppText.translation, description: AppText.translationDescription, text: line.translatedText)
+                        TranscriptPane(title: AppText.translation, description: AppText.translationDescription, text: transcript.translatedText)
                     }
                     .frame(maxWidth: .infinity, maxHeight: .infinity)
                 }

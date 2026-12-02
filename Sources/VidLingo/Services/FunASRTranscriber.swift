@@ -79,26 +79,10 @@ struct FunASRTranscriber {
         }
 
         try token.check()
-        let transcription: FunASRTranscription
-        do {
-            transcription = try Self.transcription(fromJSONData: responseData)
-        } catch {
-            throw FunASRTranscriptionError.invalidResponse
-        }
-        let segments = transcription.segments
-        let text = transcription.text
-        guard !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
-            // 空结果交给统一的无口播画面兜底流程处理。
-            return FunASRTranscription(text: "", segments: [], hasWordTimestamps: false)
-        }
-        return FunASRTranscription(
-            text: text,
-            segments: segments,
-            hasWordTimestamps: transcription.hasWordTimestamps
-        )
+        return try Self.transcription(fromJSONData: responseData)
     }
 
-    private static func transcription(fromJSONData data: Data) throws -> FunASRTranscription {
+    static func transcription(fromJSONData data: Data) throws -> FunASRTranscription {
         guard !data.isEmpty else {
             throw FunASRTranscriptionError.invalidResponse
         }
@@ -201,16 +185,7 @@ struct FunASRTranscriber {
             .sorted { $0.key < $1.key }
             .map(\.value)
             .joined(separator: " ")
-        let text: String
-        if !latestFullText.isEmpty {
-            text = latestFullText
-        } else if !sentenceText.isEmpty {
-            text = sentenceText
-        } else if !latestFallbackText.isEmpty {
-            text = latestFallbackText
-        } else {
-            text = ""
-        }
+        let text = [latestFullText, sentenceText, latestFallbackText].first { !$0.isEmpty } ?? ""
 
         let segments: [TimedTranscriptSegment]
         let hasWordTimestamps: Bool
@@ -364,29 +339,6 @@ struct FunASRTranscriber {
         "el", "pl", "cs", "hu", "ro", "bg", "hr", "sk"
     ]
 
-    static func recognizedText(from data: Data) throws -> String {
-        let response: FunASRResponse
-        do {
-            response = try JSONDecoder().decode(FunASRResponse.self, from: data)
-        } catch {
-            throw FunASRTranscriptionError.invalidResponse
-        }
-
-        let candidates = [
-            response.output?.output?.sentence?.text,
-            response.output?.sentence?.text,
-            response.output?.text,
-            response.sentence?.text,
-            response.text
-        ]
-        guard let text = candidates
-            .compactMap({ $0?.trimmingCharacters(in: .whitespacesAndNewlines) })
-            .first(where: { !$0.isEmpty }) else {
-            throw FunASRTranscriptionError.emptyOutput
-        }
-        return text
-    }
-
     private static func errorMessage(from data: Data) -> String? {
         guard let response = try? JSONDecoder().decode(FunASRErrorResponse.self, from: data) else {
             return nil
@@ -421,13 +373,6 @@ private struct FunASRContent: Encodable {
         case type
         case text
         case inputAudio = "input_audio"
-    }
-
-    func encode(to encoder: Encoder) throws {
-        var container = encoder.container(keyedBy: CodingKeys.self)
-        try container.encode(type, forKey: .type)
-        try container.encodeIfPresent(text, forKey: .text)
-        try container.encodeIfPresent(inputAudio, forKey: .inputAudio)
     }
 }
 
@@ -513,7 +458,6 @@ enum FunASRTranscriptionError: LocalizedError {
     case requestTimedOut
     case requestFailed(statusCode: Int, message: String?)
     case invalidResponse
-    case emptyOutput
 
     var errorDescription: String? {
         switch self {
@@ -530,8 +474,6 @@ enum FunASRTranscriptionError: LocalizedError {
             return "Fun-ASR 请求失败（\(statusCode)）\(detail)"
         case .invalidResponse:
             return "Fun-ASR 返回了无法解析的转写结果。"
-        case .emptyOutput:
-            return "Fun-ASR 没有返回有效口播。"
         }
     }
 }

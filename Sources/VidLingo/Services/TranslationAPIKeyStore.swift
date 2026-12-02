@@ -7,13 +7,6 @@ enum TranslationAPIKeyStore {
     private static let account = "API_KEY"
     private static let legacyAccount = "OPENAI_API_KEY"
 
-    static func hasAPIKey(
-        for provider: TranslationProviderID,
-        customEndpoint: ValidatedEndpoint? = nil
-    ) -> Bool {
-        availability(for: provider, customEndpoint: customEndpoint) == .configured
-    }
-
     static func availability(
         for provider: TranslationProviderID,
         customEndpoint: ValidatedEndpoint? = nil
@@ -68,17 +61,6 @@ enum TranslationAPIKeyStore {
         return nil
     }
 
-    static func saveAPIKey(
-        _ key: String,
-        for provider: TranslationProviderID,
-        customEndpoint: ValidatedEndpoint? = nil
-    ) throws {
-        try saveAPIKey(
-            key,
-            service: keychainService(for: provider, customEndpoint: customEndpoint)
-        )
-    }
-
     static func saveAPIKey(_ key: String, service: String) throws {
         let trimmedKey = key.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmedKey.isEmpty else {
@@ -107,13 +89,6 @@ enum TranslationAPIKeyStore {
         guard addStatus == errSecSuccess else {
             throw TranslationAPIKeyStoreError.keychainStatus(addStatus)
         }
-    }
-
-    static func deleteAPIKey(
-        for provider: TranslationProviderID,
-        customEndpoint: ValidatedEndpoint? = nil
-    ) throws {
-        try deleteAPIKey(service: keychainService(for: provider, customEndpoint: customEndpoint))
     }
 
     static func keychainService(

@@ -7,6 +7,16 @@ struct TimedTranscriptTranslation: Sendable {
 }
 
 actor LLMTranslationService {
+    private let provider: TranslationProviderID
+    private let modelName: String
+    private let customBaseURL: String
+
+    init(provider: TranslationProviderID, modelName: String, customBaseURL: String) {
+        self.provider = provider
+        self.modelName = modelName
+        self.customBaseURL = customBaseURL
+    }
+
     private enum RequestTimeout {
         static let productContext: TimeInterval = 90
         static let transcriptTranslation: TimeInterval = 240
@@ -18,18 +28,11 @@ actor LLMTranslationService {
         productContextVisionModel(provider: provider, currentModel: modelName) != nil
     }
 
-    private func adapter(for provider: TranslationProviderID) -> any LLMProviderAdapter {
-        LLMProviderAdapterFactory.make(for: provider)
-    }
+    private let adapter = ChatCompletionsProviderAdapter()
 
     // MARK: - 公共校验和请求构建
 
-    private func preparedRequest(
-        provider: TranslationProviderID,
-        modelName: String,
-        customBaseURL: String,
-        timeout: TimeInterval
-    ) throws -> (request: URLRequest, model: String) {
+    private func preparedRequest(timeout: TimeInterval) throws -> (request: URLRequest, model: String) {
         let model = modelName.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !model.isEmpty else { throw LLMTranslationError.missingModel }
 
@@ -76,29 +79,19 @@ actor LLMTranslationService {
         fileName: String,
         frameJPEGData: [Data],
         source: LanguageOption,
-        provider: TranslationProviderID,
-        modelName: String,
-        customBaseURL: String,
         token: ProcessCancellationToken
     ) async throws -> String {
         guard !text.isEmpty else { return "" }
         try token.check()
 
-        let (request, model) = try preparedRequest(
-            provider: provider,
-            modelName: modelName,
-            customBaseURL: customBaseURL,
-            timeout: RequestTimeout.productContext
-        )
+        let (request, model) = try preparedRequest(timeout: RequestTimeout.productContext)
         let prompt = productContextPrompt(text, fileName: fileName, source: source)
-        let adapter = adapter(for: provider)
 
         // 优先尝试视觉模型，失败则 fallback 到纯文本
         let visionModel = Self.productContextVisionModel(provider: provider, currentModel: model)
         if let visionModel, !frameJPEGData.isEmpty {
             do {
-                let output: String
-                output = try await adapter.sendVision(
+                let output = try await adapter.sendVision(
                     request: request,
                     model: visionModel,
                     system: productContextSystemPrompt,
@@ -108,7 +101,7 @@ actor LLMTranslationService {
                     provider: provider
                 )
                 try token.check()
-                return sanitizeProductContext(output)
+                return Self.sanitizeProductContext(output)
             } catch let error as LLMTranslationError where error.allowsVisionFallback {
                 // 仅对明确的视觉能力或 schema 不兼容降级，鉴权、额度和超时直接返回。
             }
@@ -123,46 +116,49 @@ actor LLMTranslationService {
             provider: provider
         )
         try token.check()
-        return sanitizeProductContext(output)
+        return Self.sanitizeProductContext(output)
     }
 
-    func translateShortVideoTranscript(
-        _ text: String,
-        source: LanguageOption,
-        target: LanguageOption,
-        productContext: String,
-        provider: TranslationProviderID,
-        modelName: String,
-        customBaseURL: String,
-        token: ProcessCancellationToken
-    ) async throws -> String {
-        guard !text.isEmpty else { return text }
+    func translateAndIdentifyProduct(
+        _ segments: [TimedTranscriptSegment], source: LanguageOption, target: LanguageOption,
+        fileName: String, frames: [Data], token: ProcessCancellationToken
+    ) async throws -> (String, TimedTranscriptTranslation) {
         try token.check()
+        let (request, model) = try preparedRequest(timeout: RequestTimeout.transcriptTranslation)
+        let prompt = timedTranslationRequestConfiguration(
+            segments, source: source, target: target, productContext: "", inferProduct: true
+        )
+        let user = prompt.userText + "\n视频文件名（仅供参考）：\(fileName)"
+        let options = LLMGenerationOptions(temperature: 0.2, maxTokens: 2_580, maxFrameCount: 3)
+        func sendText() async throws -> String {
+            try token.check()
+            return try await adapter.sendText(request: request, model: model, system: prompt.system,
+                                              userText: user, options: options, provider: provider)
+        }
+        let output: String
+        if frames.isEmpty {
+            output = try await sendText()
+        } else {
+            do {
+                output = try await adapter.sendVision(request: request, model: model, system: prompt.system,
+                                                      userText: user, frameJPEGData: frames, options: options, provider: provider)
+            } catch let error as LLMTranslationError where error.allowsVisionFallback {
+                output = try await sendText()
+            }
+        }
+        try token.check()
+        return try Self.parseProductTranslation(output, segments: segments)
+    }
 
-        let (request, model) = try preparedRequest(
-            provider: provider,
-            modelName: modelName,
-            customBaseURL: customBaseURL,
-            timeout: RequestTimeout.transcriptTranslation
-        )
-        let translationRequest = translationRequestConfiguration(
-            text,
-            source: source,
-            target: target,
-            productContext: productContext,
-            provider: provider,
-            modelName: model
-        )
-        let output = try await adapter(for: provider).sendText(
-            request: request,
-            model: model,
-            system: translationRequest.system,
-            userText: translationRequest.userText,
-            options: translationRequest.options,
-            provider: provider
-        )
-        try token.check()
-        return output
+    static func parseProductTranslation(_ output: String, segments: [TimedTranscriptSegment]) throws -> (String, TimedTranscriptTranslation) {
+        struct Product: Decodable { let productContext: String }
+        let json = extractJSONObject(from: output) ?? output
+        guard let product = try? JSONDecoder().decode(Product.self, from: Data(json.utf8)) else {
+            throw TimedTranslationParsingError.invalidOutput
+        }
+        let context = sanitizeProductContext(product.productContext)
+        guard !context.isEmpty else { throw TimedTranslationParsingError.invalidOutput }
+        return (context == AppText.unknownProductContext ? "" : context, try alignTimedTranslations(from: json, to: segments))
     }
 
     func translateTimedTranscript(
@@ -171,34 +167,28 @@ actor LLMTranslationService {
         source: LanguageOption,
         target: LanguageOption,
         productContext: String,
-        provider: TranslationProviderID,
-        modelName: String,
-        customBaseURL: String,
         token: ProcessCancellationToken
     ) async throws -> TimedTranscriptTranslation {
-        guard !text.isEmpty, !timedSegments.isEmpty,
-              Self.supportsTimedTranslation(provider: provider, modelName: modelName),
-              let batches = Self.timedTranslationBatches(timedSegments) else {
-            return try await fallbackTimedTranslation(
-                text,
-                source: source,
-                target: target,
-                productContext: productContext,
-                provider: provider,
-                modelName: modelName,
-                customBaseURL: customBaseURL,
-                token: token
-            )
-        }
+        guard !text.isEmpty else { return TimedTranscriptTranslation(text: text, segments: []) }
+        let batches = !timedSegments.isEmpty && Self.supportsTimedTranslation(provider: provider, modelName: modelName)
+            ? Self.timedTranslationBatches(timedSegments)
+            : nil
         try token.check()
 
-        let (request, model) = try preparedRequest(
-            provider: provider,
-            modelName: modelName,
-            customBaseURL: customBaseURL,
-            timeout: RequestTimeout.transcriptTranslation
-        )
-        let adapter = adapter(for: provider)
+        let (request, model) = try preparedRequest(timeout: RequestTimeout.transcriptTranslation)
+        let options = LLMGenerationOptions(temperature: 0.2, maxTokens: 2_500)
+        guard let batches else {
+            let output = try await adapter.sendText(
+                request: request,
+                model: model,
+                system: systemPrompt,
+                userText: fullTranscriptPrompt(text, source: source, target: target, productContext: productContext),
+                options: options,
+                provider: provider
+            )
+            try token.check()
+            return TimedTranscriptTranslation(text: output, segments: [])
+        }
         return try await Self.translateTimedBatches(batches, token: token) { batch in
             let configuration = timedTranslationRequestConfiguration(
                 batch,
@@ -211,7 +201,7 @@ actor LLMTranslationService {
                 model: model,
                 system: configuration.system,
                 userText: configuration.userText,
-                options: LLMGenerationOptions(temperature: 0.2, maxTokens: 2_500),
+                options: options,
                 provider: provider
             )
         }
@@ -263,56 +253,24 @@ actor LLMTranslationService {
         return !modelName.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
     }
 
-    private func fallbackTimedTranslation(
-        _ text: String,
-        source: LanguageOption,
-        target: LanguageOption,
-        productContext: String,
-        provider: TranslationProviderID,
-        modelName: String,
-        customBaseURL: String,
-        token: ProcessCancellationToken
-    ) async throws -> TimedTranscriptTranslation {
-        let translatedText = try await translateShortVideoTranscript(
-            text,
-            source: source,
-            target: target,
-            productContext: productContext,
-            provider: provider,
-            modelName: modelName,
-            customBaseURL: customBaseURL,
-            token: token
-        )
-        return TimedTranscriptTranslation(text: translatedText, segments: [])
-    }
-
     func generateVisualSalesCopy(
         fileName: String,
         durationText: String,
         productContext: String,
         frameJPEGData: [Data],
-        provider: TranslationProviderID,
-        modelName: String,
-        customBaseURL: String,
         token: ProcessCancellationToken
     ) async throws -> String {
         guard !frameJPEGData.isEmpty else { throw LLMTranslationError.visualFramesMissing }
         try token.check()
 
-        var (request, model) = try preparedRequest(
-            provider: provider,
-            modelName: modelName,
-            customBaseURL: customBaseURL,
-            timeout: RequestTimeout.visualAnalysis
-        )
+        var (request, model) = try preparedRequest(timeout: RequestTimeout.visualAnalysis)
         guard let visionModel = Self.productContextVisionModel(provider: provider, currentModel: model) else {
             throw LLMTranslationError.visualModelUnsupported(provider.title)
         }
 
-        // 第一轮：视频画面分析
-        let analysisResponse: String
         do {
-            analysisResponse = try await adapter(for: provider).sendVision(
+            // 第一轮：视频画面分析
+            let analysisResponse = try await adapter.sendVision(
                 request: request,
                 model: visionModel,
                 system: visualAnalysisSystemPrompt,
@@ -321,36 +279,27 @@ actor LLMTranslationService {
                 options: LLMGenerationOptions(temperature: 0.1, maxTokens: 360, maxFrameCount: 12),
                 provider: provider
             )
-        } catch let error as LLMTranslationError {
-            switch error {
-            case .emptyOutput, .invalidResponse:
-                throw LLMTranslationError.visualResponseInvalid
-            default:
-                throw error
-            }
-        }
-        try token.check()
-        let analysis = try parseVisualVideoAnalysis(from: analysisResponse)
+            try token.check()
+            let analysis = try parseVisualVideoAnalysis(from: analysisResponse)
 
-        // 第二轮：生成口播文案
-        request.timeoutInterval = RequestTimeout.visualSalesCopy
-        let salesCopyPrompt = visualSalesCopyPrompt(
-            fileName: fileName,
-            durationText: durationText,
-            productContext: productContext,
-            analysis: analysis
-        )
-        let output: String
-        do {
-            output = try await adapter(for: provider).sendVision(
+            // 第二轮：生成口播文案
+            request.timeoutInterval = RequestTimeout.visualSalesCopy
+            let output = try await adapter.sendVision(
                 request: request,
                 model: visionModel,
                 system: visualSalesCopySystemPrompt,
-                userText: salesCopyPrompt,
+                userText: visualSalesCopyPrompt(
+                    fileName: fileName,
+                    durationText: durationText,
+                    productContext: productContext,
+                    analysis: analysis
+                ),
                 frameJPEGData: frameJPEGData,
                 options: LLMGenerationOptions(temperature: 0.35, maxTokens: 520, maxFrameCount: 12),
                 provider: provider
             )
+            try token.check()
+            return output.trimmingCharacters(in: .whitespacesAndNewlines)
         } catch let error as LLMTranslationError {
             switch error {
             case .emptyOutput, .invalidResponse:
@@ -359,62 +308,56 @@ actor LLMTranslationService {
                 throw error
             }
         }
-        try token.check()
-        return output.trimmingCharacters(in: .whitespacesAndNewlines)
     }
 
-    private func translationRequestConfiguration(
+    private func fullTranscriptPrompt(
         _ text: String,
         source: LanguageOption,
         target: LanguageOption,
-        productContext: String,
-        provider: TranslationProviderID,
-        modelName: String
-    ) -> (system: String, userText: String, options: LLMGenerationOptions) {
+        productContext: String
+    ) -> String {
         let context = productContext.trimmingCharacters(in: .whitespacesAndNewlines)
-        let guardrails = translationGuardrails(for: source)
-        let userPrompt = """
+        return """
         源语言：\(source.localizedTitle)
         目标语言：\(target.localizedTitle)
         视频类型：TikTok / 短视频带货口播
         商品类型：\(context.isEmpty ? "未知商品，请根据原文谨慎判断" : context)
 
-        \(guardrails)
+        \(translationGuardrails(for: source))
 
         请把下面的 ASR 转写原文翻译成自然、易懂的简体中文。
 
         原文：
         \(text)
         """
-
-        return (
-            system: systemPrompt,
-            userText: userPrompt,
-            options: LLMGenerationOptions(
-                temperature: 0.2,
-                maxTokens: 2_500
-            )
-        )
     }
 
     private func timedTranslationRequestConfiguration(
         _ segments: [TimedTranscriptSegment],
         source: LanguageOption,
         target: LanguageOption,
-        productContext: String
+        productContext: String,
+        inferProduct: Bool = false
     ) -> (system: String, userText: String) {
         let context = productContext.trimmingCharacters(in: .whitespacesAndNewlines)
         let guardrails = translationGuardrails(for: source)
         let segmentPayload = segments.map { ["id": $0.id, "text": $0.sourceText] as [String: Any] }
         let payloadData = try? JSONSerialization.data(withJSONObject: segmentPayload, options: [.sortedKeys])
         let payload = payloadData.flatMap { String(data: $0, encoding: .utf8) } ?? "[]"
+        let outputFormat = inferProduct
+            ? #"{"productContext":"一级类目 / 具体品类","segments":[{"id":1,"translation":"中文译文"}]}"#
+            : #"{"segments":[{"id":1,"translation":"中文译文"}]}"#
+        let classification = inferProduct
+            ? "先根据全部口播识别正在展示或引导购买的商品，以该品类辅助翻译。文件名和截图仅作佐证，背景人物和装饰物不等于商品。证据不足时填宽泛品类或未知商品。不要把推测写入译文。"
+            : ""
         return (
             system: """
             \(timedTranslationSystemPrompt)
 
             你还需要保持口播片段的时间轴对应关系。对每个输入片段单独翻译，但要结合全部片段上下文纠正 ASR 错词。
             只返回 JSON，不要 Markdown 代码块、解释、标题或额外字段，格式必须是：
-            {"segments":[{"id":1,"translation":"中文译文"}]}
+            \(outputFormat)
+            \(classification)
             必须返回全部输入 id，不能合并、遗漏或新增 id。译文中不要输出时间戳、原文标签或括号说明。
             \(guardrails)
             """,
@@ -628,7 +571,7 @@ actor LLMTranslationService {
         return nil
     }
 
-    private func sanitizeProductContext(_ text: String) -> String {
+    private static func sanitizeProductContext(_ text: String) -> String {
         let firstLine = text
             .split(whereSeparator: \.isNewline)
             .map(String.init)
@@ -747,7 +690,7 @@ struct TimedTranslationItem: Decodable, Equatable, Sendable {
     let translation: String
 }
 
-private enum TimedTranslationParsingError: LocalizedError {
+enum TimedTranslationParsingError: LocalizedError {
     case invalidOutput
 
     var errorDescription: String? {

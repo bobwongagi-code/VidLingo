@@ -5,45 +5,16 @@ struct SavedTranscript: Identifiable, Equatable {
     let id: String
     let artifactKind: TranscriptArtifactKind
     let manifest: TranscriptArtifactManifest?
-    var title: String
-    var sourceText: String
-    var translatedText: String?
-    var sourceFileName: String
-    var translationFileName: String?
-    var sourceFileURL: URL
-    var translationFileURL: URL?
-    var timedSegments: [TimedTranscriptSegment]
-    var updatedAt: Date
+    let title: String
+    let sourceText: String
+    let translatedText: String
+    let sourceFileURL: URL
+    let translationFileURL: URL
+    let timedSegments: [TimedTranscriptSegment]
+    let updatedAt: Date
 
     var isVisualGeneratedCopy: Bool { artifactKind == .visualGeneratedCopy }
     var hasTimeline: Bool { !timedSegments.isEmpty }
-
-    var isOriginalAndTranslation: Bool {
-        translatedText != nil && translationFileName != nil
-    }
-
-    init(
-        fileURL: URL,
-        sourceText: String,
-        updatedAt: Date,
-        artifactKind: TranscriptArtifactKind = .transcriptionTranslation,
-        manifest: TranscriptArtifactManifest? = nil,
-        timedSegments: [TimedTranscriptSegment] = []
-    ) {
-        let fileName = fileURL.lastPathComponent
-        self.id = "current:\(fileURL.standardizedFileURL.path)"
-        self.artifactKind = artifactKind
-        self.manifest = manifest
-        self.title = SavedTranscript.title(from: sourceText, fallback: fileName)
-        self.sourceText = sourceText
-        self.translatedText = nil
-        self.sourceFileName = fileName
-        self.translationFileName = nil
-        self.sourceFileURL = fileURL
-        self.translationFileURL = nil
-        self.timedSegments = timedSegments
-        self.updatedAt = updatedAt
-    }
 
     init(
         id: String,
@@ -62,8 +33,6 @@ struct SavedTranscript: Identifiable, Equatable {
         self.title = SavedTranscript.title(from: sourceText, fallback: id)
         self.sourceText = sourceText
         self.translatedText = translatedText
-        self.sourceFileName = sourceFileURL.lastPathComponent
-        self.translationFileName = translationFileURL.lastPathComponent
         self.sourceFileURL = sourceFileURL
         self.translationFileURL = translationFileURL
         self.timedSegments = timedSegments

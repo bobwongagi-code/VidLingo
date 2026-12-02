@@ -160,7 +160,7 @@ struct TranscriptLibraryView: View {
                     if selectedTranscript.hasTimeline {
                         TimelineTranscriptPane(
                             segments: selectedTranscript.timedSegments,
-                            fallbackTranslation: selectedTranscript.translatedText ?? "",
+                            fallbackTranslation: selectedTranscript.translatedText,
                             seekPreview: nil,
                             needsRealignment: selectedTranscript.manifest?.timelineNeedsRealignment == true
                         )
@@ -234,7 +234,7 @@ private struct TranscriptLibraryRow: View {
 
     var body: some View {
         HStack(alignment: .top, spacing: 8) {
-            Image(systemName: transcript.isOriginalAndTranslation ? "doc.on.doc.fill" : "doc.text")
+            Image(systemName: "doc.on.doc.fill")
                 .foregroundStyle(isSelected ? Color.accentColor : Color.secondary)
                 .frame(width: 16)
 
